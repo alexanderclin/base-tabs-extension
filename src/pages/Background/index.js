@@ -292,6 +292,12 @@ const handleTabOnce = async (tabId, retryCount = 3, knownUrl) => {
         // URL. Acting now would ungroup them from the opener's group on a
         // URL that matches no rule, then regroup them moments later.
         if (isPendingUrl(tab, knownUrl)) return;
+        // A tab mid-navigation reports its destination in pendingUrl
+        // while tab.url still shows the old page (omnibox typing,
+        // prerender, slow navigation). Grouping now would move the tab
+        // on a URL the user has not committed to; the commit or
+        // activation event re-runs handleTab with the real URL.
+        if (tab.pendingUrl && tab.pendingUrl !== tab.url) return;
         const url = knownUrl || tab.url;
         const windowId = tab.windowId;
         const rules = await getGroupRules();
@@ -359,8 +365,19 @@ const handleTab = (tabId, retryCount = 3, knownUrl) => {
 }
 
 
-chrome.webNavigation.onCommitted.addListener(async ({ tabId, url }) => {
+chrome.webNavigation.onCommitted.addListener(async ({ tabId, url, documentLifecycle }) => {
+    // Omnibox prerendering commits the suggested page in a hidden
+    // prerender before the user presses Enter. Grouping on that commit
+    // moves the new tab on a navigation that may never happen; the
+    // activation commit (or tabs.onReplaced below) re-fires handleTab.
+    if (documentLifecycle === 'prerender') return;
     handleTab(tabId, 3, url)
+})
+
+chrome.tabs.onReplaced.addListener((addedTabId) => {
+    // Prerender activation swaps the visible tab for the prerendered
+    // one; group the tab that survived the swap.
+    handleTab(addedTabId, 3)
 })
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {

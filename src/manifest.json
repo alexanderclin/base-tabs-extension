@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Base Tabs",
+  "description": "Auto-Grouping Magic for your Tabs",
+  "options_page": "options.html",
+  "background": { "service_worker": "background.bundle.js" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": "base-32.png"
+  },
+  "icons": {
+    "128": "base-128.png"
+  },
+  "permissions": [
+    "storage",
+    "webNavigation",
+    "tabs",
+    "tabGroups"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["content.styles.css", "base-128.png", "base-32.png"],
+      "matches": []
+    }
+  ],
+  "content_security_policy": {
+    "extension-pages": "script-src 'self' https://fonts.googleapis.com/* https://*.firebaseio.com; object-src 'self'"
+  },
+  "commands": {
+    "toggle-collapse": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Toggle collapse"
+    }
+  }
+}

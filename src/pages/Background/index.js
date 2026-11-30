@@ -3,8 +3,6 @@ import { localStorage, syncStorage } from './storageManager';
 
 const tabColors = ['grey', 'yellow', 'blue', 'purple', 'green', 'red', 'pink', 'cyan', 'orange'];
 
-let collapsed = false;
-
 
 // StorageManager has no removeAll (calling it threw at startup, see upstream
 // issue #44, and left stale per-window group ids behind). removePattern
@@ -41,6 +39,19 @@ const isPendingUrl = (tab, knownUrl) => {
 const inFlightTabs = new Map();
 const queuedHandleTab = new Map();
 
+// One chain of promises per rule: each run for the same rule waits for
+// the previous one to finish before it reads the group mapping, so two
+// tabs racing to create the same rule's group cannot both create one.
+const ruleLocks = new Map();
+const withRuleLock = (key, fn) => {
+    const previous = ruleLocks.get(key) || Promise.resolve();
+    const run = previous.catch(() => {}).then(fn);
+    ruleLocks.set(key, run);
+    return run.finally(() => {
+        if (ruleLocks.get(key) === run) ruleLocks.delete(key);
+    });
+};
+
 const getGroupRules = async () => {
     const groupRules = await syncStorage.get('groupRules');
     return groupRules ? groupRules.sort((a, b) => a.key - b.key) : [];
@@ -51,14 +62,12 @@ const getCurrentWindow = async () => {
     return window;
 };
 
-const getRuleForTabGroup = async (tabGroupId) => {
-    const windowGroupEntries = await localStorage.getAll(`window:.*:rule:.*:groupId`);
-    const match = windowGroupEntries.find(([k, v]) => v === tabGroupId);
+const getRuleForTabGroup = (tabGroupId, windowGroupEntries, groupRules) => {
+    const match = windowGroupEntries.find(([, v]) => v === tabGroupId);
     if (match) {
-        const [k, v] = match;
+        const [k] = match;
         const ruleId = k.replace(new RegExp('window:.*:rule:'), '').replace(':groupId', '')
-        const groupRules = await getGroupRules()
-        return groupRules.find(r => r.id.toString() === ruleId);
+        return groupRules.find(r => r.id.toString() === ruleId) || null;
     }
     return null;
 };
@@ -73,10 +82,11 @@ const getTabGroup = async (id) => new Promise(resolve => chrome.tabGroups.get(id
 
 const updateTabGroups = async (args = {}) => {
     if (chrome.tabGroups) {
-        if (args.collapsed !== undefined) {
-            collapsed = args.collapsed;
-        }
         const tabGroups = await getBaseTabGroups();
+        // Fetch once, not once per group: the old code re-read the
+        // rules and every group mapping inside the loop.
+        const windowGroupEntries = await localStorage.getAll(`window:.*:rule:.*:groupId`);
+        const rules = await getGroupRules();
         for (const tabGroupId of tabGroups) {
             try {
                 const group = await getTabGroup(tabGroupId)
@@ -87,8 +97,8 @@ const updateTabGroups = async (args = {}) => {
                 if (args.collapsed === undefined || group.collapsed !== args.collapsed) {
                     await chrome.tabGroups.update(tabGroupId, args);
                 }
-                const rule = await getRuleForTabGroup(tabGroupId);
-                if (rule) await updateTabGroupForRule(group.windowId, group.id, rule);
+                const rule = getRuleForTabGroup(tabGroupId, windowGroupEntries, rules);
+                if (rule) await updateTabGroupForRule(group.windowId, group.id, rule, rules);
             } catch (e) {
                 console.error(e.stack)
             }
@@ -129,18 +139,14 @@ const setGroupIdForRule = async (rule, windowId, groupId) => {
     await localStorage.set(key, groupId);
 }
 
-const getActiveGroupIds = async (windowId) => {
-    const rules = await getGroupRules();
-    const groupIds = await Promise.all(rules.map(r => getGroupIdForRule(windowId, r)));
-    return groupIds.filter(gId => !!gId) || [];
-}
-
 const assignAllTabsInWindow = async () => {
     const tabs = await chrome.tabs.query({ status: 'complete' });
     const window = await getCurrentWindow()
-    for (const tab of tabs) {
-        await handleTab(tab.id)
-    }
+    // Handle tabs concurrently: handleTab is serialised per tab and
+    // group creation is serialised per rule, so concurrent runs cannot
+    // create duplicate groups. The old serial loop made startup
+    // grouping linear in the tab count.
+    await Promise.all(tabs.map(tab => handleTab(tab.id)))
     await alignTabs(window.id)
 }
 
@@ -172,8 +178,10 @@ const clearOldEntries = async () => {
     const rules = await getGroupRules();
     const oldRuleGroupEntries = allRuleGroupEntries.filter(([k, v]) => !rules.some(r => k.includes(`rule:${r.id}:groupId`)))
 
+    if (!oldRuleGroupEntries.length) return;
+    // Query the tabs once, not once per stale entry.
+    const tabs = await new Promise(resolve => chrome.tabs.query({}, resolve));
     for (const [k, groupId] of oldRuleGroupEntries) {
-        const tabs = await new Promise(resolve => chrome.tabs.query({}, resolve));
         const tabsStillInGroup = tabs.filter(t => t.groupId === groupId)
         for (const tab of tabsStillInGroup) {
             await new Promise(resolve => chrome.tabs.ungroup(tab.id, resolve));
@@ -183,10 +191,10 @@ const clearOldEntries = async () => {
     await localStorage.remove(oldKeys);
 }
 
-const updateTabGroupForRule = async (windowId, groupId, rule) => {
+const updateTabGroupForRule = async (windowId, groupId, rule, rules = null) => {
     if (chrome.tabGroups) {
-        const rules = await getGroupRules();
-        const color = getColorForRule(rule, rules);
+        const allRules = rules || await getGroupRules();
+        const color = getColorForRule(rule, allRules);
         const group = await getTabGroup(groupId);
         if (!group) return;
 
@@ -289,21 +297,26 @@ const handleTabOnce = async (tabId, retryCount = 3, knownUrl) => {
         const rules = await getGroupRules();
         const rule = checkForRuleMatch(url, rules) || null;
         if (rule && !tab.pinned) {
-            const existingGroupId = await getGroupIdForRule(windowId, rule);
-            // Already in the right group: never call chrome.tabs.group()
-            // again for it. Re-grouping an already-grouped tab is not a
-            // no-op in Chrome -- it reorders the tab and re-fires the
-            // update events that brought us here.
-            if (existingGroupId && tab.groupId === existingGroupId) {
-                await updateTabGroupForRule(windowId, existingGroupId, rule);
-                return;
-            }
-            const groupId = await getOrCreateTabGroup(windowId, tabId, existingGroupId);
-
-            await updateTabGroupForRule(windowId, groupId, rule)
-            if (existingGroupId !== groupId) {
-                await setGroupIdForRule(rule, windowId, groupId)
-            }
+            // Group creation is not atomic across tabs: two tabs
+            // matching a brand-new rule at once both saw "no group yet"
+            // and each created one, orphaning the first. Serialise per
+            // rule (per window) so the second run re-reads the mapping
+            // the first one wrote. The tab is re-read inside the lock:
+            // it may have moved while waiting for its turn.
+            await withRuleLock(`${windowId}:${rule.id}`, async () => {
+                const freshTab = await chrome.tabs.get(tabId).catch(() => null);
+                if (!freshTab || freshTab.pinned) return;
+                const existingGroupId = await getGroupIdForRule(windowId, rule);
+                if (existingGroupId && freshTab.groupId === existingGroupId) {
+                    await updateTabGroupForRule(windowId, existingGroupId, rule, rules);
+                    return;
+                }
+                const groupId = await getOrCreateTabGroup(windowId, tabId, existingGroupId);
+                await updateTabGroupForRule(windowId, groupId, rule, rules);
+                if (existingGroupId !== groupId) {
+                    await setGroupIdForRule(rule, windowId, groupId)
+                }
+            });
         } else {
             const tabGroups = await getBaseTabGroups();
             const inBaseTabGroup = tabGroups.includes(tab.groupId);
@@ -361,26 +374,57 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
     handleTab(tabId, 5)
 })
 
-chrome.runtime.onStartup.addListener(() => {
-    clearAllWindowKeys().catch(e => console.error(e && e.stack ? e.stack : e));
-});
+// The window-key cleanup and the initial scan race at browser startup:
+// the scan starts during script evaluation while onStartup is delivered
+// afterwards, so the cleanup could wipe mappings the scan had just
+// written. Wait for the cleanup (or a short timeout, for wakes where
+// onStartup never fires) before scanning, and await the scan so a
+// failure is caught instead of becoming an unhandled rejection, as
+// the old fire-and-forget try/catch around the un-awaited calls was.
+const startupCleanup = (() => {
+    let settle;
+    const done = new Promise((resolve) => { settle = resolve; });
+    let settled = false;
+    const settleOnce = () => { if (!settled) { settled = true; settle(); } };
+    chrome.runtime.onStartup.addListener(async () => {
+        try {
+            await clearAllWindowKeys();
+        } catch (e) {
+            console.error(e && e.stack ? e.stack : e);
+        } finally {
+            settleOnce();
+        }
+    });
+    setTimeout(settleOnce, 250);
+    return done;
+})();
 
 // Scan all existing tabs and assign them
-try {
-    assignAllTabsInWindow();
-    kickoutNonMatchingTabs();
-} catch (e) {
-    console.error(e.stack);
-}
+(async () => {
+    try {
+        await startupCleanup;
+        await assignAllTabsInWindow();
+        await kickoutNonMatchingTabs();
+    } catch (e) {
+        console.error(e && e.stack ? e.stack : e);
+    }
+})();
 
-chrome.action.onClicked.addListener(tab => {
-    assignAllTabsInWindow();
-    kickoutNonMatchingTabs();
-});
-
-chrome.commands.onCommand.addListener(command => {
+chrome.commands.onCommand.addListener(async (command) => {
     if (command === 'toggle-collapse') {
-        updateTabGroups({ collapsed: !collapsed });
+        // Derive the direction from the groups' real state. The old
+        // code flipped a module-level variable that was only set when
+        // this extension collapsed/expanded, so after collapsing a
+        // group by hand the hotkey toggled the wrong way.
+        const tabGroups = await getBaseTabGroups();
+        const groups = [];
+        for (const id of tabGroups) {
+            const group = await getTabGroup(id);
+            if (group) groups.push(group);
+        }
+        if (!groups.length) return;
+        const anyExpanded = groups.some(g => !g.collapsed);
+        updateTabGroups({ collapsed: anyExpanded });
     }
 });
 
@@ -410,7 +454,7 @@ const handleTabGroupUpdate = async (tabGroup) => {
         const gId = await getGroupIdForRule(tabGroup.windowId, r);
         if (gId === tabGroup.id) {
             await alignTabs(tabGroup.windowId);
-            await updateTabGroupForRule(tabGroup.windowId, tabGroup.id, r);
+            await updateTabGroupForRule(tabGroup.windowId, tabGroup.id, r, rules);
             return;
         }
     }

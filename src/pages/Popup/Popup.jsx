@@ -70,8 +70,10 @@ const initialRules = [
   { key: 4, name: 'news', pattern: 'news.*', color: 'green' },
 ]
 
-const rule = (key = 0, pattern = '', name = 'rule') => ({ key, pattern, name })
-const getRandomInt = max => Math.floor(Math.random() * Math.floor(max));
+const generateRuleId = () => {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return `rule-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+};
 
 const updateBackground = debounce(() => {
   chrome.runtime.sendMessage({ updated: true })
@@ -81,12 +83,6 @@ const collapseBackground = debounce((state) => {
   chrome.runtime.sendMessage({ collapse: state, expand: !state })
 }, 100)
 
-// Async call to wayscript program to log new user event
-const logNewUserEvent = () => {
-  const url = 'https://45845.wayscript.io?env=prod';
-  fetch(url)
-};
-
 const Popup = () => {
   const [isLoading, setIsLoading] = useState(true)
   const [groupRules, setGroupRules] = useState([])
@@ -94,12 +90,15 @@ const Popup = () => {
   const [value, setValue] = useState(0);
   const [hasConfirmed, setHasConfirmed] = useState(false);
 
-  useEffect(async () => {
-    const groupRules = await syncStorage.get('groupRules');
-    const hasConfirmed = await syncStorage.get('hasConfirmed');
-    setHasConfirmed(hasConfirmed)
-    setGroupRules(groupRules || [])
-    setIsLoading(false)
+  useEffect(() => {
+    const load = async () => {
+      const groupRules = await syncStorage.get('groupRules');
+      const hasConfirmed = await syncStorage.get('hasConfirmed');
+      setHasConfirmed(hasConfirmed)
+      setGroupRules(groupRules || [])
+      setIsLoading(false)
+    };
+    load();
   }, [])
 
 
@@ -109,9 +108,20 @@ const Popup = () => {
   }
 
   const saveGroupRules = async (rules, shouldRefresh = false) => {
+    // Ids key the per-window group mappings in local storage, so two
+    // rules must never share one. The old code used
+    // getRandomInt(100000): with enough rules a collision was only a
+    // matter of time, and colliding rules fight over one group.
+    // Assign in place: Formik holds references to these same objects,
+    // so a copy would leave the form's rules id-less and reassign a
+    // fresh id on every save.
     const rulesWithIds = rules.map((r) => {
       if (r.id) return r;
-      r.id = getRandomInt(100000);
+      let id;
+      do {
+        id = generateRuleId();
+      } while (rules.some(other => other !== r && other.id === id));
+      r.id = id;
       return r;
     })
     await syncStorage.set('groupRules', rulesWithIds)
@@ -122,9 +132,11 @@ const Popup = () => {
 
   const confirmInitial = async () => {
     syncStorage.set('hasConfirmed', true)
-    logNewUserEvent()
     await saveGroupRules(initialRules, true)
-    setTimeout(updateBackground(), 3000)
+    // Pass the debounced function itself: the old code called it
+    // immediately and passed its return value to setTimeout, so the
+    // delayed refresh never happened.
+    setTimeout(updateBackground, 3000)
     setHasConfirmed(true)
   }
 

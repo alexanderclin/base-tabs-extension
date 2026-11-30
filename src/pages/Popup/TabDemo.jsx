@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import styled, { css } from 'styled-components';
 import ArrowUpwardIcon from '@material-ui/icons/ArrowUpward';
 import ArrowDownwardIcon from '@material-ui/icons/ArrowDownward';
@@ -236,8 +236,6 @@ const FakeTab = ({ icon, name, groupName=null, groupColor=COLORS.blue }) => {
 }
 
 
-const ruleToText = rule => `${rule.name}, ${rule.pattern}${rule.color ? ', ' + rule.color : ''}`
-
 const initialTabs = [
     { name: 'Inbox - johndoe@gmail.com', icon: GmailIconUrl, groupName: 'email', groupColor: COLORS.blue },
     { name: 'base tabs extension', icon: GoogleIconUrl, groupName: null, groupColor: null },
@@ -246,8 +244,8 @@ const initialTabs = [
 
 const TabDemo = (props) => {
     const { onConfirm } = props;
-    const [tabs, setTabs] = useState(initialTabs);
-  
+    const tabs = initialTabs;
+
     return (
         <FillColumn>
         <ExampleWrapper>

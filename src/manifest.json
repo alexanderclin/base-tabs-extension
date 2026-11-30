@@ -18,7 +18,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["content.styles.css", "base-128.png", "base-32.png"],
+      "resources": ["base-128.png", "base-32.png"],
       "matches": []
     }
   ],

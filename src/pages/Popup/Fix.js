@@ -9,7 +9,6 @@ window.screenTop < 0 ||
 window.screenLeft > window.screen.width ||
 window.screenTop > window.screen.height
 ) {
-    console.log('HERE')
     chrome.runtime.getPlatformInfo(function (info) {
         if (info.os === 'mac') {
             const fontFaceSheet = new CSSStyleSheet()

@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import styled, { css } from 'styled-components';
-import formik, { Formik, Field, Form, useFormik, FieldArray } from "formik";
+import { useFormik } from "formik";
 import ArrowUpwardIcon from '@material-ui/icons/ArrowUpward';
 import ArrowDownwardIcon from '@material-ui/icons/ArrowDownward';
 import DoneIcon from '@material-ui/icons/Check';
@@ -9,17 +9,14 @@ import DeleteIcon from '@material-ui/icons/Delete';
 import FilterListIcon from '@material-ui/icons/FilterList';
 import EditIcon from '@material-ui/icons/Edit';
 
-import data from '@emoji-mart/data'
-import Picker from '@emoji-mart/react'
-
 import ClearAllIcon from '@material-ui/icons/ClearAll';
 import SortIcon from '@material-ui/icons/Sort';
 import Select from '@material-ui/core/Select';
 import MenuItem from '@material-ui/core/MenuItem';
 import Fab from '@material-ui/core/Fab';
 import Tooltip from '@material-ui/core/Tooltip';
-import Draggable, { DraggableCore } from 'react-draggable'; // Both at the same time
 import { COLORS } from '../Colors'
+import { localStorage as chromeLocalStorage } from '../Background/storageManager';
 
 import TabDemo from './TabDemo';
 
@@ -141,9 +138,6 @@ const Wrapper = styled.div`
   }
 `
 
-const PreCol = styled.div`
-  width: 6rem;
-`
 const PostCol = styled.div`
   width: 12rem;
 `
@@ -221,27 +215,14 @@ const FillColumn = styled.div`
   height: 100%;
 `
 
-const getAll = (ptrn) => {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(null, (data) => {
-      if (!data) {
-        resolve(undefined);
-      } else {
-        if (ptrn) {
-          resolve(Object.entries(data).filter(([k, v]) => k.match(ptrn)));
-        } else {
-          resolve(Object.entries(data));
-        }
-      }
-
-    });
-  })
-};
-
 const getBaseTabGroups = async (windowId = null) => {
+  // Group-id mappings are written to chrome.storage.local by the
+  // background script (setGroupIdForRule). The old code read
+  // chrome.storage.sync here, which never holds those keys, so the
+  // collapse check below always reported "no collapsed groups".
   const pattern = windowId ? `window:${windowId}:rule:.*:groupId` : `window:.*:rule:.*:groupId`
-  const windowGroupEntries = await getAll(pattern);
-  return windowGroupEntries.map(([k, v]) => v) || [];
+  const windowGroupEntries = await chromeLocalStorage.getAll(pattern);
+  return windowGroupEntries.map(([, v]) => v) || [];
 };
 
 const isAnyBaseTabGroupCollapsed = async () => {
@@ -253,12 +234,10 @@ const isAnyBaseTabGroupCollapsed = async () => {
   return collapsedGroups.length > 0;
 }
 
-const TAB_BORDER_COLOR = '#9a9a9a';
-
-const ruleToText = rule => `${rule.name}, ${rule.pattern.replace('\n', '   ')}${rule.color ? ', ' + rule.color : ''}`
+const ruleToText = rule => `${rule.name}, ${rule.pattern.split('\n').join('   ')}${rule.color ? ', ' + rule.color : ''}`
 
 const RuleForm = (props) => {
-  const { groupRules, saveGroupRules, handleUpdate, handleCollapseGroups, showConfirm, handleConfirm } = props;
+  const { groupRules, saveGroupRules, handleCollapseGroups, showConfirm, handleConfirm } = props;
   const [isDirty, setIsDirty] = useState(false);
   const [isBulkMode, setIsBulkMode] = useState(false);
   const [bulkValue, setBulkValue] = useState(groupRules.map(ruleToText).join('\n'));
@@ -278,22 +257,24 @@ const RuleForm = (props) => {
   });
 
   const removeRule = (index) => {
-    formik.values.groupRules.splice(index, 1)
-    formik.setFieldValue(formik.values.groupRules);
+    const nextRules = formik.values.groupRules.filter((_, i) => i !== index);
+    formik.setFieldValue('groupRules', nextRules);
     setIsDirty(true);
-    saveGroupRules(formik.values.groupRules)
+    saveGroupRules(nextRules)
   }
 
   const updateRuleOrder = (index, change) => {
     const otherIndex = index + change;
     setMovedRule({ [index]: change > 0 ? 'down' : 'up' })
     setTimeout(() => {
-      formik.values.groupRules[index].key = otherIndex;
-      formik.values.groupRules[otherIndex].key = index;
-      formik.setFieldValue(formik.values.groupRules.sort((a, b) => a.key - b.key));
+      const nextRules = formik.values.groupRules.map(r => ({ ...r }));
+      const [moved] = nextRules.splice(index, 1);
+      nextRules.splice(otherIndex, 0, moved);
+      nextRules.forEach((r, i) => { r.key = i; });
+      formik.setFieldValue('groupRules', nextRules);
       setIsDirty(true)
       setMovedRule({})
-      saveGroupRules(formik.values.groupRules)
+      saveGroupRules(nextRules)
     }, 100)
   }
 
@@ -315,21 +296,23 @@ const RuleForm = (props) => {
       key: formik.values.groupRules.length,
       color: getNewColor(),
     }
-    formik.setFieldValue(formik.values.groupRules.push(newRule));
-    setNewestRule(formik.values.groupRules.length)
+    const nextRules = [...formik.values.groupRules, newRule];
+    formik.setFieldValue('groupRules', nextRules);
+    setNewestRule(nextRules.length)
   };
 
   const handleEmojiSelection = (index, emoji) => {
-    formik.values.groupRules[index].name = emoji + ' ' + formik.values.groupRules[index].name;
+    const nextRules = formik.values.groupRules.map((r, i) =>
+      i === index ? { ...r, name: emoji + ' ' + r.name } : r);
+    formik.setFieldValue('groupRules', nextRules);
     setShowEmojiRow(null);
     setIsDirty(true);
-    saveGroupRules(formik.values.groupRules);
+    saveGroupRules(nextRules);
   };
 
   const allowUp = index => index > 0;
   const allowDown = index => index < (formik.values.groupRules && formik.values.groupRules.length - 1);
   const allValid = formik.values.groupRules.every(rule => rule.name.length > 0 && rule.pattern.length > 0)
-  const changed = formik.dirty || isDirty;
 
   const textToRules = (rawText) => {
     const lines = rawText.split('\n');
@@ -337,7 +320,11 @@ const RuleForm = (props) => {
     return rules;
   }
   const lineToRule = (text, key) => {
-    const fields = text.split(',').map(f => f.replace('   ', '\n').trim())
+    // Split on ', ' boundaries is ambiguous if a pattern contains a comma,
+    // so the bulk format keeps comma as the field separator (as before).
+    // Restore every '   ' separator, not just the first: ruleToText joins
+    // all newlines this way, so a multi-line pattern must round-trip whole.
+    const fields = text.split(',').map(f => f.split('   ').join('\n').trim())
     if (text.trim().length === 0) return null;
     if (fields.length < 2 || fields.length > 3 || fields.slice(0, 2).some(f => f.length === 0)) {
       return { error: 'Invalid format' }

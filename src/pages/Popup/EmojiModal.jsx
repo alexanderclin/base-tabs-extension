@@ -35,9 +35,18 @@ const EmojiModal = (props) => {
     <Modal
       open={open}
       style={modalStyle}
+      onClose={handleClose}
       onClick={() => handleClose()}
     >
-      <PickerWrapper onClick={(e) => e.stopPropagation()}>
+      <PickerWrapper
+        onClick={event => event.stopPropagation()}
+        onKeyDownCapture={event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation();
+            handleClose();
+          }
+        }}
+      >
         <Picker
           className="picker"
           autoFocus

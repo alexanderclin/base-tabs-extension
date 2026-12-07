@@ -5,18 +5,14 @@ based on customizable URL-pattern rules, with customizable group colors,
 rule-based group ordering, and a Collapse All button (Alt + Shift + C).
 
 Base Tabs is a fork of [Acid Tabs](https://github.com/jdhayford/acid-tabs-extension)
-by Jack Hayford, renamed and with a fix for the freeze that happened when
-middle-clicking a link from one tab group into another. See
-[FREEZE_FIX.md](FREEZE_FIX.md) for the root cause. The original MIT license
-is retained in [LICENSE](LICENSE).
+by Jack Hayford. The original MIT license is retained in [LICENSE](LICENSE).
 
 ## Install (load unpacked)
 
-**Disable or remove Acid Tabs first.** Base Tabs reads the same
-`groupRules` key in `chrome.storage.sync` (so your existing rules carry
-over automatically) and the same per-window group bookkeeping in local
-storage. Running both extensions at once makes them fight over the same
-groups.
+**Disable Acid Tabs first** if it is installed. Both extensions can try
+to move the same tabs. To retain existing Base Tabs rules when upgrading
+an unpacked install, replace the files in the existing extension folder
+and click **Reload** in Chrome.
 
 1. Build (see below) so the `build/` folder exists, or use an existing
    `build/` folder.
@@ -25,17 +21,15 @@ groups.
 
 ## Build
 
-The upstream toolchain is from the Node 10/13 era. On a modern Node
-(24 was used here) the build needs the legacy OpenSSL provider, because
-webpack 5 hashes with MD4:
+Use Node.js 24.
 
 ```sh
-npm install
-NODE_OPTIONS=--openssl-legacy-provider npm run build
+npm ci
+npm test
+npm run build
 ```
 
-`package.json` pins an `object.assign` override to 4.1.7: the locked
-4.1.0 tarball is refused (403) by the npm registry from this environment.
+You can also run `node utils/build.js` directly.
 
 Then select the `build/` folder from the "Manage Extensions" page with
 developer settings on, as "Load Unpacked Extension".

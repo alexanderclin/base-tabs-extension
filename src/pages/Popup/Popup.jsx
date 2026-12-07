@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import styled, { createGlobalStyle } from 'styled-components';
 
 import './Fix';
@@ -7,8 +7,7 @@ import RuleForm from './RuleForm';
 import { ThemeProvider, createMuiTheme } from '@material-ui/core/styles';
 import UpgradeNotice from './UpgradeNotice';
 import { syncStorage } from '../Background/storageManager';
-
-import debounce from 'lodash.debounce';
+import { ensureRuleIds } from './ruleIds';
 
 const theme = createMuiTheme({
   palette: {
@@ -16,7 +15,6 @@ const theme = createMuiTheme({
   }
 });
 
-const DARK_BLUE = '#282C34';
 const BASE_GREEN = '#12FA73';
 
 const GlobalStyle = createGlobalStyle`
@@ -70,104 +68,83 @@ const initialRules = [
   { key: 4, name: 'news', pattern: 'news.*', color: 'green' },
 ]
 
-const generateRuleId = () => {
-  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
-  return `rule-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
-};
-
-const updateBackground = debounce(() => {
-  chrome.runtime.sendMessage({ updated: true })
-}, 250)
-
-const collapseBackground = debounce((state) => {
-  chrome.runtime.sendMessage({ collapse: state, expand: !state })
-}, 100)
-
 const Popup = () => {
   const [isLoading, setIsLoading] = useState(true)
   const [groupRules, setGroupRules] = useState([])
-  const [formKey, setFormKey] = useState('initial')
-  const [value, setValue] = useState(0);
+  const [formKey, setFormKey] = useState(0);
   const [hasConfirmed, setHasConfirmed] = useState(false);
+  const [error, setError] = useState('');
+  const latestSave = useRef(0);
 
   useEffect(() => {
     const load = async () => {
-      const groupRules = await syncStorage.get('groupRules');
-      const hasConfirmed = await syncStorage.get('hasConfirmed');
-      setHasConfirmed(hasConfirmed)
-      setGroupRules(groupRules || [])
-      setIsLoading(false)
+      try {
+        const { groupRules, hasConfirmed } = await syncStorage.request('get', ['groupRules', 'hasConfirmed']);
+        setHasConfirmed(hasConfirmed || Boolean(groupRules?.length));
+        setGroupRules(ensureRuleIds(groupRules || []).sort((a, b) => a.key - b.key));
+        setIsLoading(false);
+      } catch (error) {
+        setError(`Could not load rules. ${error.message}`);
+      }
     };
     load();
-  }, [])
+  }, []);
 
+  const saveGroupRules = async (rules, shouldRefresh = false, confirm = false) => {
+    const save = ++latestSave.current;
+    const rulesWithIds = ensureRuleIds(rules).map((rule, key) => ({ ...rule, key }));
+    try {
+      const data = { groupRules: rulesWithIds };
+      if (confirm) data.hasConfirmed = true;
+      await syncStorage.request('set', data);
+      if (save === latestSave.current) {
+        setError('');
+        if (confirm) setHasConfirmed(true);
+        if (shouldRefresh) {
+          setGroupRules(rulesWithIds);
+          setFormKey(key => key + 1);
+        }
+      }
+      return true;
+    } catch (error) {
+      if (save === latestSave.current) setError(`Could not save rules. ${error.message}`);
+      return false;
+    }
+  };
 
-  const rerenderForm = () => {
-    const rand = Math.floor(Math.random() * 1000)
-    setFormKey(`form-${rand}`)
-  }
-
-  const saveGroupRules = async (rules, shouldRefresh = false) => {
-    // Ids key the per-window group mappings in local storage, so two
-    // rules must never share one. The old code used
-    // getRandomInt(100000): with enough rules a collision was only a
-    // matter of time, and colliding rules fight over one group.
-    // Assign in place: Formik holds references to these same objects,
-    // so a copy would leave the form's rules id-less and reassign a
-    // fresh id on every save.
-    const rulesWithIds = rules.map((r) => {
-      if (r.id) return r;
-      let id;
-      do {
-        id = generateRuleId();
-      } while (rules.some(other => other !== r && other.id === id));
-      r.id = id;
-      return r;
-    })
-    await syncStorage.set('groupRules', rulesWithIds)
-    setGroupRules(rulesWithIds)
-    updateBackground()
-    if (shouldRefresh) rerenderForm()
-  }
-
-  const confirmInitial = async () => {
-    syncStorage.set('hasConfirmed', true)
-    await saveGroupRules(initialRules, true)
-    // Pass the debounced function itself: the old code called it
-    // immediately and passed its return value to setTimeout, so the
-    // delayed refresh never happened.
-    setTimeout(updateBackground, 3000)
-    setHasConfirmed(true)
-  }
+  const collapseBackground = async (collapsed) => {
+    try {
+      const response = await chrome.runtime.sendMessage({ collapse: collapsed, expand: !collapsed });
+      if (response.error) throw new Error(response.error);
+      return true;
+    } catch (error) {
+      setError(`Could not change groups. ${error.message}`);
+      return false;
+    }
+  };
 
   const upgradeNeeded = !chrome.tabGroups;
   const renderMain = () => {
     if (upgradeNeeded) return <UpgradeNotice version />;
-    if (isLoading) return '';
-    switch (value) {
-      case 0:
-        return (
-          <>
-            <RuleForm
-              key={formKey}
-              groupRules={groupRules}
-              saveGroupRules={saveGroupRules}
-              handleCollapseGroups={collapseBackground}
-              handleReload={updateBackground}
-              showConfirm={!hasConfirmed}
-              handleConfirm={confirmInitial}
-            />
-          </>
-        )
-    }
-  }
-  // return null;
+    if (isLoading) return null;
+    return (
+      <RuleForm
+        key={formKey}
+        groupRules={groupRules}
+        saveGroupRules={saveGroupRules}
+        handleCollapseGroups={collapseBackground}
+        showConfirm={!hasConfirmed}
+        handleConfirm={() => saveGroupRules(initialRules, true, true)}
+      />
+    );
+  };
   return (
     <ThemeProvider theme={theme}>
       <div className="App">
         <GlobalStyle />
         <Wrapper>
           <ContentWrapper>
+            {error && <p role="alert">{error}</p>}
             {renderMain()}
           </ContentWrapper>
         </Wrapper>

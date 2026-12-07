@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import styled, { css } from 'styled-components';
 import { useFormik } from "formik";
 import ArrowUpwardIcon from '@material-ui/icons/ArrowUpward';
@@ -16,7 +16,8 @@ import MenuItem from '@material-ui/core/MenuItem';
 import Fab from '@material-ui/core/Fab';
 import Tooltip from '@material-ui/core/Tooltip';
 import { COLORS } from '../Colors'
-import { localStorage as chromeLocalStorage } from '../Background/storageManager';
+import { groupMappingPattern, localStorage as chromeLocalStorage } from '../Background/storageManager';
+import { newRuleId } from './ruleIds';
 
 import TabDemo from './TabDemo';
 
@@ -25,13 +26,10 @@ import Button from '@material-ui/core/Button';
 import TextField from '@material-ui/core/TextField';
 
 import './Popup.css';
-import EmojiModal from './EmojiModal';
+const EmojiModal = lazy(() => import(/* webpackChunkName: "emoji-picker" */ './EmojiModal'));
 
 const BASE_GREEN = '#12FA73';
-const BASE_ORANGE = '#fa7312';
 const BASE_RED = '#fb4453';
-const BASE_PURPLE = '#7312fa';
-const DARK_BLUE = '#282C34';
 
 const Wrapper = styled.div`
   display: flex;
@@ -113,51 +111,12 @@ const Wrapper = styled.div`
     opacity: 1;
   }
 
-  .moving {
-    // background: red !important;
-    transition: transform 75ms ease-in-out;
-    transform: translate(0, 5px);
-  }
-
-  .moving--up {
-    transform: translate(0, -2rem);
-  }
-  
-  .moving--down {
-    transform: translate(0, 2rem);
-  }
-
-  .moving--fade {
-    opacity: 0;
-  }
-
-  .moving--indirect {
-    svg {
-      display: none;
-    }
-  }
 `
 
 const PostCol = styled.div`
   width: 12rem;
 `
 
-
-const Icon = styled.div`
-  cursor: pointer;
-  color: #f1f1f1;
-  &:hover {
-    color: ${BASE_GREEN};
-  }
-
-  ${props => props.disabled && css`
-    cursor: initial;
-
-    &:hover{
-      color: inherit;
-    }
-  `}
-`
 
 const Row = styled.div`
   width: 100%;
@@ -215,67 +174,40 @@ const FillColumn = styled.div`
   height: 100%;
 `
 
-const getBaseTabGroups = async (windowId = null) => {
-  // Group-id mappings are written to chrome.storage.local by the
-  // background script (setGroupIdForRule). The old code read
-  // chrome.storage.sync here, which never holds those keys, so the
-  // collapse check below always reported "no collapsed groups".
-  const pattern = windowId ? `window:${windowId}:rule:.*:groupId` : `window:.*:rule:.*:groupId`
-  const windowGroupEntries = await chromeLocalStorage.getAll(pattern);
-  return windowGroupEntries.map(([, v]) => v) || [];
-};
-
-const isAnyBaseTabGroupCollapsed = async () => {
-  if (!chrome.tabGroups) return false;
-  const baseTabGroups = await getBaseTabGroups();
-  const rawTabGroups = await new Promise(resolve => chrome.tabGroups.query({}, resolve));
-  const managedTabGroups = rawTabGroups.filter(tg => baseTabGroups.some(t => t === tg.id))
-  const collapsedGroups = managedTabGroups.filter(tg => tg.collapsed)
-  return collapsedGroups.length > 0;
-}
-
-const ruleToText = rule => `${rule.name}, ${rule.pattern.split('\n').join('   ')}${rule.color ? ', ' + rule.color : ''}`
+const quoteField = field => /[",]/.test(field) ? `"${field.replace(/"/g, '""')}"` : field;
+const ruleToText = rule => [rule.name, rule.pattern.split('\n').join('   '), ...(rule.color ? [rule.color] : [])]
+  .map(quoteField).join(', ');
+const isValidRule = rule => rule.name.trim() && rule.pattern.trim();
 
 const RuleForm = (props) => {
   const { groupRules, saveGroupRules, handleCollapseGroups, showConfirm, handleConfirm } = props;
-  const [isDirty, setIsDirty] = useState(false);
   const [isBulkMode, setIsBulkMode] = useState(false);
   const [bulkValue, setBulkValue] = useState(groupRules.map(ruleToText).join('\n'));
   const [newestRule, setNewestRule] = useState(null);
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [showBottomRow, setShowBottomRow] = useState(false);
-  const [movedRule, setMovedRule] = useState({});
   const [showEmojiRow, setShowEmojiRow] = useState(null);
+  const previousRules = useRef(groupRules);
 
   const formik = useFormik({
     initialValues: {
       groupRules
     },
-    onSubmit: (values) => {
-      saveGroupRules(values.groupRules)
-    },
+    onSubmit: () => {},
   });
+  // Formik clones its initial values, so record the actual first form snapshot.
+  const lastFormRules = useRef(formik.values.groupRules);
 
   const removeRule = (index) => {
     const nextRules = formik.values.groupRules.filter((_, i) => i !== index);
     formik.setFieldValue('groupRules', nextRules);
-    setIsDirty(true);
-    saveGroupRules(nextRules)
   }
 
   const updateRuleOrder = (index, change) => {
-    const otherIndex = index + change;
-    setMovedRule({ [index]: change > 0 ? 'down' : 'up' })
-    setTimeout(() => {
-      const nextRules = formik.values.groupRules.map(r => ({ ...r }));
-      const [moved] = nextRules.splice(index, 1);
-      nextRules.splice(otherIndex, 0, moved);
-      nextRules.forEach((r, i) => { r.key = i; });
-      formik.setFieldValue('groupRules', nextRules);
-      setIsDirty(true)
-      setMovedRule({})
-      saveGroupRules(nextRules)
-    }, 100)
+    const nextRules = [...formik.values.groupRules];
+    const [moved] = nextRules.splice(index, 1);
+    nextRules.splice(index + change, 0, moved);
+    formik.setFieldValue('groupRules', nextRules);
   }
 
   const getNewColor = () => {
@@ -291,6 +223,7 @@ const RuleForm = (props) => {
 
   const addNewRule = () => {
     const newRule = {
+      id: newRuleId(),
       name: '',
       pattern: '',
       key: formik.values.groupRules.length,
@@ -298,7 +231,7 @@ const RuleForm = (props) => {
     }
     const nextRules = [...formik.values.groupRules, newRule];
     formik.setFieldValue('groupRules', nextRules);
-    setNewestRule(nextRules.length)
+    setNewestRule(newRule.id);
   };
 
   const handleEmojiSelection = (index, emoji) => {
@@ -306,13 +239,10 @@ const RuleForm = (props) => {
       i === index ? { ...r, name: emoji + ' ' + r.name } : r);
     formik.setFieldValue('groupRules', nextRules);
     setShowEmojiRow(null);
-    setIsDirty(true);
-    saveGroupRules(nextRules);
   };
 
   const allowUp = index => index > 0;
   const allowDown = index => index < (formik.values.groupRules && formik.values.groupRules.length - 1);
-  const allValid = formik.values.groupRules.every(rule => rule.name.length > 0 && rule.pattern.length > 0)
 
   const textToRules = (rawText) => {
     const lines = rawText.split('\n');
@@ -320,47 +250,74 @@ const RuleForm = (props) => {
     return rules;
   }
   const lineToRule = (text, key) => {
-    // Split on ', ' boundaries is ambiguous if a pattern contains a comma,
-    // so the bulk format keeps comma as the field separator (as before).
-    // Restore every '   ' separator, not just the first: ruleToText joins
-    // all newlines this way, so a multi-line pattern must round-trip whole.
-    const fields = text.split(',').map(f => f.split('   ').join('\n').trim())
     if (text.trim().length === 0) return null;
+    const fields = [];
+    const field = /(?:\s*"((?:[^"]|"")*)"\s*|([^,]*))(,|$)/y;
+    for (;;) {
+      const [, quoted, plain, separator] = field.exec(text);
+      fields.push(quoted === undefined ? plain.trim() : quoted.replace(/""/g, '"'));
+      if (!separator) break;
+    }
     if (fields.length < 2 || fields.length > 3 || fields.slice(0, 2).some(f => f.length === 0)) {
       return { error: 'Invalid format' }
     }
-    const color = fields.length > 2 && Object.keys(COLORS).includes(fields[2]) ? fields[2] : getNewColor();
-    return { key, name: fields[0], pattern: fields[1], color }
+    if (fields[2] && !Object.keys(COLORS).includes(fields[2])) return { error: 'Invalid color' };
+    return { key, name: fields[0], pattern: fields[1].split('   ').join('\n'), color: fields[2] || undefined };
   }
 
-  const handleCollapse = (state) => {
-    setIsCollapsed(state)
-    handleCollapseGroups(state)
+  const handleCollapse = async (state) => {
+    if (await handleCollapseGroups(state)) setIsCollapsed(state);
   }
-
-  const updateCollapsed = async () => {
-    const newIsCollapsed = await isAnyBaseTabGroupCollapsed();
-    setIsCollapsed(newIsCollapsed);
-  }
-
-  const toggleCollapseListener = async (command) => {
-    if (command === 'toggle-collapse') {
-      setTimeout(updateCollapsed, 100);
-    }
-  };
 
   useEffect(() => {
-    if (allValid) {
-      saveGroupRules(formik.values.groupRules)
-      setBulkValue(formik.values.groupRules.map(ruleToText).join('\n'))
-    }
+    const rules = formik.values.groupRules;
+    if (lastFormRules.current === rules) return;
+    lastFormRules.current = rules;
+    // Preserve the saved version of a rule during an incomplete edit.
+    // Other valid changes, including deletions, can still be saved.
+    const prior = previousRules.current;
+    const byId = new Map(prior.map(rule => [rule.id, rule]));
+    const next = rules.map(rule => isValidRule(rule) ? rule : byId.get(rule.id)).filter(Boolean);
+    if (prior.length === next.length && prior.every((rule, index) => rule === next[index])) return;
+    previousRules.current = next;
+    saveGroupRules(next).then(saved => {
+      if (!saved && previousRules.current === next) previousRules.current = prior;
+    });
   }, [formik.values.groupRules])
 
   useEffect(() => {
+    let active = true;
+    const updateCollapsed = async () => {
+      try {
+        const [entries, groups] = await Promise.all([
+          chromeLocalStorage.getAll(groupMappingPattern),
+          chrome.tabGroups.query({}),
+        ]);
+        const owned = new Set(entries.map(([, id]) => id));
+        const managed = groups.filter(group => owned.has(group.id));
+        if (active) setIsCollapsed(managed.length > 0 && managed.every(group => group.collapsed));
+      } catch (error) {
+        console.error(error);
+      }
+    };
+    let refresh;
+    const refreshCollapsed = () => {
+      clearTimeout(refresh);
+      refresh = setTimeout(updateCollapsed, 75);
+    };
     updateCollapsed();
-    setTimeout(() => setShowBottomRow(true), 10)
-    chrome.commands.onCommand.addListener(toggleCollapseListener);
-    return () => chrome.commands.onCommand.removeListener(toggleCollapseListener);
+    const show = setTimeout(() => setShowBottomRow(true), 10);
+    chrome.tabGroups.onUpdated.addListener(refreshCollapsed);
+    chrome.tabGroups.onRemoved.addListener(refreshCollapsed);
+    chrome.tabGroups.onCreated.addListener(refreshCollapsed);
+    return () => {
+      active = false;
+      clearTimeout(show);
+      clearTimeout(refresh);
+      chrome.tabGroups.onUpdated.removeListener(refreshCollapsed);
+      chrome.tabGroups.onRemoved.removeListener(refreshCollapsed);
+      chrome.tabGroups.onCreated.removeListener(refreshCollapsed);
+    };
   }, [])
 
   if (showConfirm) {
@@ -370,10 +327,27 @@ const RuleForm = (props) => {
   if (isBulkMode) {
     const parsedRules = textToRules(bulkValue);
     const isBulkValid = parsedRules.every(r => !r.error)
-    const confirmBulk = (rules) => {
+    const confirmBulk = async () => {
       if (!isBulkValid) return;
-      saveGroupRules(parsedRules, true)
-      setIsBulkMode(false)
+      if (bulkValue === previousRules.current.map(ruleToText).join('\n')) {
+        setIsBulkMode(false);
+        return;
+      }
+      const available = new Set(previousRules.current);
+      // Reserve unchanged rules first so insertions or reordering preserve IDs.
+      for (const matches of [
+        (old, rule) => old.name === rule.name && old.pattern === rule.pattern,
+        (old, rule) => old.name === rule.name || old.pattern === rule.pattern,
+      ]) {
+        for (const rule of parsedRules) {
+          if (rule.id != null) continue;
+          const candidates = [...available].filter(old => matches(old, rule));
+          if (candidates.length !== 1) continue;
+          rule.id = candidates[0].id;
+          available.delete(candidates[0]);
+        }
+      }
+      if (await saveGroupRules(parsedRules, true)) setIsBulkMode(false);
     }
     return (
       <Wrapper style={{ marginTop: '1rem', padding: '0 1rem' }}>
@@ -398,35 +372,21 @@ const RuleForm = (props) => {
     )
   }
 
-  const getMove = (i) => {
-    if (movedRule[i]) {
-      return movedRule[i];
-    }
-
-
-    if (movedRule[i - 1] == 'down') {
-      if (i === 1) return 'fade';
-      return 'up'
-    }
-    if (movedRule[i + 1] == 'up') {
-      if (i === 0) return 'fade';
-      return 'down'
-    }
-  }
-
-  const indirectlyMoved = i => getMove(i) && !movedRule[i];
-
   const shouldShowLabel = (i) => i === 0;
 
   return (
-    <Wrapper style={{}}>
-      <EmojiModal
-        open={showEmojiRow != null}
-        handleClose={() => setShowEmojiRow(null)}
-        handleEmojiSelection={(emoji) => handleEmojiSelection(showEmojiRow, emoji)}
-      />
+    <Wrapper>
+      {showEmojiRow != null && (
+        <Suspense fallback={null}>
+          <EmojiModal
+            open
+            handleClose={() => setShowEmojiRow(null)}
+            handleEmojiSelection={emoji => handleEmojiSelection(showEmojiRow, emoji)}
+          />
+        </Suspense>
+      )}
       <br />
-      <form onSubmit={formik.handleSubmit}>
+      <form onSubmit={event => event.preventDefault()}>
         {/* <Icon style={{ position: 'absolute' }}><ArrowBackIcon /></Icon> */}
         {formik.values.groupRules.length === 0 && (
           <FillColumn style={{ justifyContent: 'center', fontSize: '1.1rem' }}>
@@ -466,7 +426,7 @@ const RuleForm = (props) => {
           </Row>
         )} */}
         {formik.values.groupRules.map((groupRule, i) => (
-          <Row className={getMove(i) ? `moving moving--${getMove(i)} ${indirectlyMoved(i) ? 'moving--indirect' : ''}` : ''} key={groupRule.key || '0'} alignItems='flex-end' style={{ paddingLeft: '1rem', boxSizing: 'border-box' }}>
+          <Row key={groupRule.id} alignItems='flex-end' style={{ paddingLeft: '1rem', boxSizing: 'border-box' }}>
             <svg className="reaction" onClick={() => setShowEmojiRow(i)} transform="scale(1.25, 1.25)" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path fillRule="evenodd" clipRule="evenodd" d="M12 1h-1v3H8v1h3v3h1V5h3V4h-3V1zM6 4.022A5.5 5.5 0 1 0 11.978 10h-1.005A4.5 4.5 0 1 1 6 5.027V4.022zM4.5 9a1 1 0 1 0 0-2 1 1 0 0 0 0 2zm2 2.5c.712 0 1.355-.298 1.81-.776l.707.708A3.49 3.49 0 0 1 6.5 12.5a3.49 3.49 0 0 1-2.555-1.108l.708-.708A2.493 2.493 0 0 0 6.5 11.5zm2-2.5a1 1 0 1 0 0-2 1 1 0 0 0 0 2z" /></svg>
             <TextField
               style={{ minWidth: '8rem' }}
@@ -475,7 +435,7 @@ const RuleForm = (props) => {
               label={shouldShowLabel(i) ? "Name" : null}
               value={groupRule.name}
               error={formik.dirty && groupRule.name.length === 0}
-              autoFocus={i === newestRule - 1}
+              autoFocus={groupRule.id === newestRule}
               required
               placeholder='Group Name'
               onChange={formik.handleChange}
@@ -495,7 +455,7 @@ const RuleForm = (props) => {
             <Select
               key={`groupRules.${i}.color`}
               name={`groupRules.${i}.color`}
-              value={groupRule.color}
+              value={groupRule.color || ''}
               onChange={formik.handleChange}
               displayEmpty
               renderValue={(val) => (
@@ -503,7 +463,7 @@ const RuleForm = (props) => {
               )}
             >
               {Object.entries(COLORS).map(([colorKey, colorVal]) => (
-                <MenuItem value={colorKey}><ColorCircle value={colorVal} /></MenuItem>
+                <MenuItem key={colorKey} value={colorKey}><ColorCircle value={colorVal} /></MenuItem>
               ))}
             </Select>
             <PostCol>
@@ -531,7 +491,10 @@ const RuleForm = (props) => {
                 )}
               </Button>
             </Tooltip>
-            <Button onClick={() => setIsBulkMode(true)} style={{ marginLeft: '0.5rem' }}>
+            <Button onClick={() => {
+              setBulkValue(previousRules.current.map(ruleToText).join('\n'));
+              setIsBulkMode(true);
+            }} style={{ marginLeft: '0.5rem' }}>
               <EditIcon style={{ paddingRight: '0.75rem' }} />
               <div>Bulk Edit</div>
             </Button>

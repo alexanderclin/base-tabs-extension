@@ -3,13 +3,22 @@ process.env.BABEL_ENV = 'production';
 process.env.NODE_ENV = 'production';
 process.env.ASSET_PATH = '/';
 
-var webpack = require('webpack'),
+var fs = require('fs'),
+  webpack = require('webpack'),
   config = require('../webpack.config');
 
 delete config.chromeExtensionBoilerplate;
 
 config.mode = 'production';
 
-webpack(config, function (err) {
-  if (err) throw err;
+fs.mkdirSync(config.output.path, { recursive: true });
+webpack(config, function (err, stats) {
+  if (err) {
+    console.error(err);
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log(stats.toString({ preset: 'errors-warnings' }));
+  if (stats.hasErrors()) process.exitCode = 1;
 });

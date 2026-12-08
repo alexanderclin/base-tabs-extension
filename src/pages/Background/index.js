@@ -87,7 +87,28 @@ async function removeMappings(windowId, assignments, ruleIds) {
     }
 }
 
-async function alignGroups(tabs, assignments, currentRules) {
+async function placeNewGroup(strip, sizes, orderedGroups, pinnedCount, groupId) {
+    if (!sizes.has(groupId)) return false;
+    const remaining = strip.filter(id => id !== groupId);
+    let offset = pinnedCount;
+    let destination;
+    for (const id of orderedGroups) {
+        if (id === groupId) {
+            destination = offset;
+            continue;
+        }
+        if (remaining[offset] !== id) return false;
+        offset += sizes.get(id);
+    }
+
+    if (destination === undefined) return false;
+    if (strip.indexOf(groupId) !== destination) {
+        await chrome.tabGroups.move(groupId, { index: destination });
+    }
+    return true;
+}
+
+async function alignGroups(tabs, assignments, currentRules, newGroupId) {
     const strip = tabs.map(tab => tab.groupId);
     const sizes = new Map();
     let offset = 0;
@@ -96,10 +117,13 @@ async function alignGroups(tabs, assignments, currentRules) {
         if (tab.pinned) offset++;
     }
 
-    for (const rule of currentRules) {
-        const groupId = assignments.get(rule.id);
+    const orderedGroups = currentRules.map(rule => assignments.get(rule.id)).filter(id => sizes.has(id));
+    // Chrome can create a group beside the opener. If the rest of the strip
+    // already follows the rules, move the new group once, past any intervening groups.
+    if (await placeNewGroup(strip, sizes, orderedGroups, offset, newGroupId)) return;
+
+    for (const groupId of orderedGroups) {
         const size = sizes.get(groupId);
-        if (!size) continue;
         const index = strip.indexOf(groupId);
         if (index !== offset) {
             // The prefix is already in order. Mirror each move locally so the next
@@ -194,7 +218,10 @@ async function reconcileWindow(windowId, changes) {
                 if (!error.message.startsWith('No group with id')) throw error;
             }
         }
-        if (groupId === undefined) groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        if (groupId === undefined) {
+            groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+            changes.newGroupId = groupId;
+        }
         if (existing !== groupId) {
             // Keep the new ownership in memory immediately, including during a
             // retry, and persist it before handling more work for this window.
@@ -209,13 +236,13 @@ async function reconcileWindow(windowId, changes) {
     }
     if (assignments.size && (changes.align || changes.all || changes.visuals)) {
         await updateGroups(windowId, tabs, assignments, currentRules, changes.collapsed);
-        if (changes.align || changes.all) await alignGroups(tabs, assignments, currentRules);
+        if (changes.align || changes.all) await alignGroups(tabs, assignments, currentRules, changes.newGroupId);
     }
     if (!assignments.size) mappings.delete(windowId);
 }
 
 const newChanges = () => ({
-    tabs: new Set(), all: false, visuals: false, align: false, closed: false, collapsed: undefined,
+    tabs: new Set(), all: false, visuals: false, align: false, closed: false, collapsed: undefined, newGroupId: undefined,
 });
 
 function schedule(windowId, { tabId, all, visuals, closed, collapsed } = {}) {

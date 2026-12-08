@@ -19,7 +19,7 @@ function event() {
     };
 }
 
-function fixture(initialTabs, initialGroups, entries) {
+function fixture(initialTabs, initialGroups, entries, storedRules = rules) {
     const tabs = new Map(initialTabs.map(tab => [tab.id, { windowId: 1, ...tab }]));
     const groups = new Map(initialGroups.map(group => [group.id, { windowId: 1, ...group }]));
     const storage = new Map(entries);
@@ -39,6 +39,19 @@ function fixture(initialTabs, initialGroups, entries) {
             async query({ windowId }) { return [...tabs.values()].filter(tab => tab.windowId === windowId).map(tab => ({ ...tab })); },
             async group({ tabIds, groupId, createProperties }) {
                 if (groupId === undefined) {
+                    // A new group starts at the end of the first tab's
+                    // original group, or at the tab itself if it is ungrouped.
+                    const firstTab = tabs.get(tabIds[0]);
+                    const strip = [...tabs.values()].filter(tab => tab.windowId === firstTab.windowId)
+                        .sort((a, b) => a.index - b.index);
+                    const endOfSource = firstTab.groupId === -1
+                        ? firstTab.index
+                        : strip.findLastIndex(tab => tab.groupId === firstTab.groupId);
+                    const selected = new Set(tabIds);
+                    const destination = strip.slice(0, endOfSource + 1).filter(tab => !selected.has(tab.id)).length;
+                    const remaining = strip.filter(tab => !selected.has(tab.id));
+                    remaining.splice(destination, 0, ...tabIds.map(id => tabs.get(id)));
+                    remaining.forEach((tab, index) => { tab.index = index; });
                     groupId = nextGroup++;
                     groups.set(groupId, { id: groupId, windowId: createProperties.windowId, collapsed: false });
                 }
@@ -89,7 +102,7 @@ function fixture(initialTabs, initialGroups, entries) {
             async set(key, id) { storage.set(key, id); },
             async remove(keys) { for (const key of keys) storage.delete(key); },
         },
-        syncStorage: { async get() { calls.syncReads++; return rules; } },
+        syncStorage: { async get() { calls.syncReads++; return storedRules; } },
         setTimeout(fn, delay) { const id = nextTimer++; timers.set(id, { fn, delay }); return id + 1; },
         clearTimeout(id) { timers.delete(id - 1); },
     };
@@ -142,6 +155,38 @@ test('an inherited group stays in place until commit and new tabs move together 
     assert.deepEqual(state.calls.update, [10, 11]);
     assert.deepEqual(state.calls.move, []);
     assert.equal(state.calls.syncReads, 1);
+});
+
+test('a new destination group moves into rule order without moving intervening groups', async () => {
+    const state = fixture([
+        { id: 1, index: 0, url: 'https://pinned.test', groupId: -1, pinned: true },
+        { id: 2, index: 1, url: 'https://source.test', groupId: 10 },
+        { id: 3, index: 2, url: 'about:blank', groupId: 10 },
+        { id: 4, index: 3, url: 'https://source.test/another', groupId: 10 },
+        { id: 5, index: 4, url: 'https://chat.test', groupId: 11 },
+        { id: 6, index: 5, url: 'https://docs.test', groupId: 12 },
+        { id: 7, index: 6, url: 'https://unmatched.test', groupId: -1 },
+    ], [
+        { id: 10, title: 'Source', color: 'blue', collapsed: false },
+        { id: 11, title: 'Chat', color: 'cyan', collapsed: false },
+        { id: 12, title: 'Docs', color: 'red', collapsed: false },
+    ], [['window:1:rule:0:groupId', 10], ['window:1:rule:2:groupId', 11], ['window:1:rule:3:groupId', 12]], [
+        rules[0],
+        { id: 2, key: 1, pattern: 'chat.test', name: 'Chat', color: 'cyan' },
+        { id: 3, key: 2, pattern: 'docs.test', name: 'Docs', color: 'red' },
+        { ...rules[1], key: 3 },
+    ]);
+
+    state.failMove();
+    state.changeTab(3, { url: 'https://target.test/new' });
+    await state.flush();
+
+    assert.deepEqual(state.calls.group, [{ tabIds: [3], groupId: 100 }]);
+    assert.deepEqual(state.calls.ungroup, []);
+    assert.deepEqual(state.calls.move, [{ id: 100, index: 5 }]);
+    assert.equal(state.storage.get('window:1:rule:1:groupId'), 100);
+    assert.equal(state.groups.get(100).title, 'Target');
+    assert.deepEqual([...state.tabs.values()].sort((a, b) => a.index - b.index).map(tab => tab.id), [1, 2, 4, 5, 6, 3, 7]);
 });
 
 test('edits reconcile every window and group placement retries from a fresh snapshot', async () => {

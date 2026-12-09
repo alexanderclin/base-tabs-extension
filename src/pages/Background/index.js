@@ -188,6 +188,8 @@ async function reconcileWindow(windowId, changes) {
 
     let tabs = (await chrome.tabs.query({ windowId, windowType: 'normal' })).sort((a, b) => a.index - b.index);
     const owned = new Set(assignments.values());
+    const openGroups = new Set(tabs.map(tab => tab.groupId));
+    const detachBeforeCreation = [];
     const batches = new Map();
     const ungroup = [];
 
@@ -196,7 +198,12 @@ async function reconcileWindow(windowId, changes) {
         if (!isSettled(tab)) continue;
         const rule = matchTab(tab, currentRules);
         if (rule) {
-            if (assignments.get(rule.id) === tab.groupId) continue;
+            const destination = assignments.get(rule.id);
+            if (destination === tab.groupId) continue;
+            if (tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE && !openGroups.has(destination)) {
+                detachBeforeCreation.push(tab.id);
+                continue;
+            }
             if (!batches.has(rule.id)) batches.set(rule.id, []);
             batches.get(rule.id).push(tab.id);
         } else if (owned.has(tab.groupId)) {
@@ -204,8 +211,20 @@ async function reconcileWindow(windowId, changes) {
         }
     }
 
-    // A destination gets one grouping call per batch, even if several tabs
-    // commit at once. Move straight from the opener's group to the destination.
+    if (detachBeforeCreation.length) {
+        // Detach first so Chrome never has to split the opener's group while
+        // constructing a new one. Recheck membership and navigation next turn.
+        await chrome.tabs.ungroup(detachBeforeCreation);
+        const pending = windows.get(windowId).changes;
+        for (const id of changes.tabs) pending.tabs.add(id);
+        pending.all ||= changes.all;
+        pending.align ||= changes.align;
+        pending.visuals ||= changes.visuals;
+        pending.collapsed ??= changes.collapsed;
+        return;
+    }
+
+    // Existing destinations still receive their whole batch in one edit.
     const membershipChanged = batches.size > 0 || ungroup.length > 0;
     if (membershipChanged) changes.align = true;
     for (const [ruleId, tabIds] of batches) {

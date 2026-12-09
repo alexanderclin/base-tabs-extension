@@ -61,10 +61,21 @@ function fixture(initialTabs, initialGroups, entries, storedRules = rules) {
             },
             async ungroup(ids) {
                 calls.ungroup.push([...ids]);
-                for (const id of ids) tabs.get(id).groupId = -1;
+                for (const id of ids) {
+                    const tab = tabs.get(id);
+                    const strip = [...tabs.values()].filter(other => other.windowId === tab.windowId)
+                        .sort((a, b) => a.index - b.index);
+                    const last = strip.findLastIndex(other => other.groupId === tab.groupId);
+                    strip.splice(tab.index, 1);
+                    strip.splice(last, 0, tab);
+                    strip.forEach((other, index) => { other.index = index; });
+                    tab.groupId = -1;
+                    chrome.tabs.onUpdated.dispatch(id, { groupId: -1 }, { ...tab });
+                }
             },
         },
         tabGroups: {
+            TAB_GROUP_ID_NONE: -1,
             onUpdated: event(),
             onRemoved: event(),
             async query({ windowId }) {
@@ -182,11 +193,30 @@ test('a new destination group moves into rule order without moving intervening g
     await state.flush();
 
     assert.deepEqual(state.calls.group, [{ tabIds: [3], groupId: 100 }]);
-    assert.deepEqual(state.calls.ungroup, []);
+    assert.deepEqual(state.calls.ungroup, [[3]]);
     assert.deepEqual(state.calls.move, [{ id: 100, index: 5 }]);
     assert.equal(state.storage.get('window:1:rule:1:groupId'), 100);
     assert.equal(state.groups.get(100).title, 'Target');
     assert.deepEqual([...state.tabs.values()].sort((a, b) => a.index - b.index).map(tab => tab.id), [1, 2, 4, 5, 6, 3, 7]);
+});
+
+test('a link that redirects after leaving the opener never creates the old destination', async () => {
+    const state = fixture([
+        { id: 1, index: 0, url: 'https://source.test', groupId: 10 },
+        { id: 2, index: 1, url: 'about:blank', groupId: 10 },
+    ], [{ id: 10, title: 'Source', color: 'blue', collapsed: false }], [
+        ['window:1:rule:0:groupId', 10],
+    ]);
+    const ungroup = state.chrome.tabs.ungroup;
+    state.chrome.tabs.ungroup = async ids => {
+        await ungroup(ids);
+        state.changeTab(2, { url: 'https://source.test/redirected' });
+    };
+    state.changeTab(2, { url: 'https://target.test/link' });
+    await state.flush();
+    assert.deepEqual(state.calls.ungroup, [[2]]);
+    assert.deepEqual(state.calls.group, [{ tabIds: [2], groupId: 10 }]);
+    assert.equal(state.groups.size, 1);
 });
 
 test('edits reconcile every window and group placement retries from a fresh snapshot', async () => {
